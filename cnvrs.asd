@@ -36,6 +36,8 @@
   :serial t
   :in-order-to ((asdf:test-op (asdf:test-op "cnvrs/analyzer/tests")))
   :components ((:file "src/analyzer/package")
+               (:file "src/analyzer/model")
+               (:file "src/analyzer/patterns")
                (:file "src/analyzer/analyzer")))
 
 (asdf:defsystem #:cnvrs/analyzer/tests

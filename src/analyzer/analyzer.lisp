@@ -1,144 +1,23 @@
 (in-package #:cnvrs/analyzer)
 
-;; Reports deliberately separate evidence from advice. A future runtime pass can
-;; attach measured decision costs without changing static findings into timings.
-(defstruct analysis-report (mode :static) diagnostics statistics (complete-p t))
-(defstruct diagnostic code severity rule path source expression message suggestions evidence)
-
-(defun rule-source (grammar rule)
-  "Return the original rule's source plist, or NIL for native forms.
-Offsets are zero-based character offsets, END exclusive; lines are one-based."
-  (cdr (assoc rule (getf (etypecase grammar
-                         (cnvrs::parser-definition (cnvrs:parser-definition-metadata grammar))
-                         (cnvrs::parser (cnvrs:parser-metadata grammar)))
-                        :rule-sources))))
-
-(defun children (expression)
-  (typecase expression
-    (cnvrs::parser-sequence-expr (cnvrs::parser-expr-parts expression))
-    (cnvrs::parser-unary-expr (list (cnvrs::parser-expr-body expression)))))
-
-(defun set-union (a b) (union a b :test #'equal))
-(defun set-equal (a b) (and (= (length a) (length b)) (subsetp a b :test #'equal)))
-
-;; FIRST members are (:token value), (:eof), (:any), or (:except tokens).
-;; Wildcards and complements remain symbolic, rather than using a guessed
-;; finite token vocabulary. Predicates are opaque, potentially successful epsilons.
-(defun first-info (expression first nullable)
-  (typecase expression
-    (cnvrs::parser-reference-expr
-     (let ((name (cnvrs::parser-expr-name expression)))
-       (values (gethash name first) (gethash name nullable))))
-    (cnvrs::parser-token-expr
-     (let ((value (cnvrs::parser-expr-value expression)))
-       (values (list (if (eq value cnvrs:+end-of-input+) '(:eof) (list :token value))) nil)))
-    (cnvrs::parser-wildcard-expr (values '((:any)) nil))
-    (cnvrs::parser-not-token-expr
-     (values (list (list :except (cnvrs::parser-expr-excluded expression))) nil))
-    (cnvrs::parser-choice-expr
-     (let ((result nil) (empty nil))
-       (dolist (part (children expression))
-         (multiple-value-bind (tokens eps) (first-info part first nullable)
-           (setf result (set-union result tokens) empty (or empty eps))))
-       (values result empty)))
-    (cnvrs::parser-sequence-expr
-     (let ((result nil) (empty t))
-       (dolist (part (children expression))
-         (unless empty (return))
-         (multiple-value-bind (tokens eps) (first-info part first nullable)
-           (setf result (set-union result tokens) empty eps)))
-       (values result empty)))
-    (cnvrs::parser-unary-expr
-     (multiple-value-bind (tokens eps)
-         (first-info (cnvrs::parser-expr-body expression) first nullable)
-       (values tokens (or eps (typep expression 'cnvrs::parser-optional-expr)
-                              (typep expression 'cnvrs::parser-star-expr)))))
-    (t (values nil t))))
-
-(defun token-overlap-p (a b)
-  (cond ((or (eq (first a) :eof) (eq (first b) :eof)) (equal a b))
-        ((or (eq (first a) :any) (eq (first b) :any)) t)
-        ((eq (first a) :token)
-         (if (eq (first b) :token) (equal (second a) (second b))
-             (not (member (second a) (second b) :test #'equal))))
-        ((eq (first b) :token) (token-overlap-p b a))
-        (t t)))
-
-(defun overlap (a b)
-  (remove-if-not (lambda (x) (some (lambda (y) (token-overlap-p x y)) b)) a))
-
-(defun repetition-p (expression)
-  (or (typep expression 'cnvrs::parser-star-expr)
-      (typep expression 'cnvrs::parser-plus-expr)))
-
-(defun contexts (expression after first nullable function &optional path)
-  "Visit each expression with its context-sensitive FIRST-of-continuation set."
-  (funcall function expression after path)
-  (cond
-    ((typep expression 'cnvrs::parser-choice-expr)
-     (loop for child in (children expression) for index from 0 do
-       (contexts child after first nullable function (append path (list index)))))
-    ((typep expression 'cnvrs::parser-sequence-expr)
-     (let ((next after))
-       (loop for child in (reverse (children expression))
-             for index downfrom (1- (length (children expression))) do
-         (contexts child next first nullable function (append path (list index)))
-         (multiple-value-bind (tokens eps) (first-info child first nullable)
-           (setf next (if eps (set-union tokens next) tokens))))))
-    ((typep expression 'cnvrs::parser-unary-expr)
-     (contexts (cnvrs::parser-expr-body expression)
-               (if (repetition-p expression)
-                   (set-union after (first-info expression first nullable)) after)
-               first nullable function (append path '(0))))))
-
-(defun has-type-p (expression type)
-  (or (typep expression type) (some (lambda (x) (has-type-p x type)) (children expression))))
-
-(defun costly-prefix-p (expression rules &optional (memo (make-hash-table :test 'eq)))
-  "A shared fragment has variable/unbounded extent if it repeats or recurses."
-  (or (repetition-p expression)
-      (if (typep expression 'cnvrs::parser-reference-expr)
-          (let* ((name (cnvrs::parser-expr-name expression))
-                 (known (gethash name memo :unknown)))
-            (case known
-              (:visiting t)
-              (:unknown
-               (setf (gethash name memo) :visiting)
-               (setf (gethash name memo) (costly-prefix-p (gethash name rules) rules memo)))
-              (otherwise known)))
-          (some (lambda (x) (costly-prefix-p x rules memo)) (children expression)))))
-
-(defun parts (expression)
-  ;; Labels stay intact: factoring across them may change the returned tree.
-  (if (and (typep expression 'cnvrs::parser-sequence-expr)
-           (not (typep expression 'cnvrs::parser-choice-expr)))
-      (children expression) (list expression)))
-
-(defun common-prefix (a b)
-  (loop for x in (parts a) for y in (parts b)
-        while (equal (cnvrs::parser-expr-source x) (cnvrs::parser-expr-source y))
-        collect x))
-
-(defun grammar-input (grammar)
-  (etypecase grammar
-    (list (values grammar nil))
-    (cnvrs::parser-definition
-     (when (eq (cnvrs::parser-definition-kind grammar) :lexer)
-       (cnvrs::grammar-fail "The analyzer currently supports parser rules only"))
-     (values (loop for rule in (cnvrs::parser-definition-rules grammar)
-                   unless (third rule) collect (subseq rule 0 2)) grammar))
-    (cnvrs::parser
-     (unless (cnvrs:parser-source-rules grammar)
-       (cnvrs::grammar-fail "Recompile this parser to retain analyzer source forms"))
-     (values (cnvrs:parser-source-rules grammar) grammar))))
-
-(defun analyze-grammar (grammar &key (max-comparisons 10000))
+(defun analyze-grammar (grammar &key (max-comparisons 10000) (lookahead-depth 3)
+                                     (max-prefixes 128) (max-prefix-states 2000)
+                                     (max-total-prefix-states 250000)
+                                     (max-coverage-states 512))
   "Statically inspect native rule pairs, a definition, or a compiled parser.
 No parsing, compilation, callbacks, or cache training occurs. MAX-COMPARISONS
 bounds pairwise alternative checks globally; COMPLETE-P is NIL if exhausted.
+LOOKAHEAD-DEPTH (1..16, default 3) sets the local token horizon. Prefix state,
+word, and structural coverage budgets also mark incomplete analysis when hit.
+Diagnostics are stably sorted by descending PRIORITY, with separate CONFIDENCE.
 Paths are zero-based child indexes in CNVRS's precedence-normalized expressions.
 Findings are conservative hypotheses, not proofs of ambiguity or runtime cost."
   (check-type max-comparisons (integer 0 *))
+  (check-type lookahead-depth (integer 1 16))
+  (check-type max-prefixes (integer 1 *))
+  (check-type max-prefix-states (integer 1 *))
+  (check-type max-total-prefix-states (integer 0 *))
+  (check-type max-coverage-states (integer 1 *))
   (multiple-value-bind (forms source-grammar) (grammar-input grammar)
     (unless forms (cnvrs::grammar-fail "Expected nonempty parser rule definitions"))
     (let* ((rules (make-hash-table :test 'eq))
@@ -146,6 +25,12 @@ Findings are conservative hypotheses, not proofs of ambiguity or runtime cost."
            (nullable (make-hash-table :test 'eq))
            (follow (make-hash-table :test 'eq))
            (extent (make-hash-table :test 'eq))
+           (profiles (make-hash-table :test 'eq))
+           (sensitivity (make-hash-table :test 'eq))
+           (prefix-budget (make-prefix-budget :total-limit max-total-prefix-states
+                                              :state-limit max-prefix-states
+                                              :word-limit max-prefixes :depth lookahead-depth))
+           (coverage-limited 0)
            (names (make-hash-table :test 'eq))
            (cnvrs::*parser-rule-packages* nil)
            (findings nil) (comparisons 0) (complete t) (ordered nil))
@@ -189,10 +74,19 @@ Findings are conservative hypotheses, not proofs of ambiguity or runtime cost."
         (let* ((source (when source-grammar (rule-source source-grammar name)))
                (antlr-p (eq (getf source :language) :antlr4)))
           (labels
-              ((emit (code severity expr path message suggestions &rest evidence)
-                 (push (make-diagnostic :code code :severity severity :rule name :path path
-                                        :source source :expression (cnvrs::parser-expr-source expr)
-                                        :message message :suggestions suggestions :evidence evidence) findings))
+              ((sensitive (expr)
+                 (multiple-value-bind (value found) (gethash expr sensitivity)
+                   (if found value (setf (gethash expr sensitivity) (semantic-sensitive-p expr rules)))))
+               (profile (expr)
+                 (or (gethash expr profiles)
+                     (setf (gethash expr profiles) (token-prefixes expr rules prefix-budget))))
+               (emit (code severity expr path message suggestions &rest evidence)
+                 (multiple-value-bind (priority confidence)
+                     (finding-rank code (getf evidence :lookahead) (getf evidence :semantic-sensitive-p))
+                   (push (make-diagnostic :code code :severity severity :rule name :path path
+                                          :source source :expression (cnvrs::parser-expr-source expr)
+                                          :priority priority :confidence confidence
+                                          :message message :suggestions suggestions :evidence evidence) findings)))
                (choice (expr after path)
                  (loop for tail on (children expr) for i from 0 do
                    (loop for b in (rest tail) for j from (1+ i) do
@@ -208,38 +102,71 @@ Findings are conservative hypotheses, not proofs of ambiguity or runtime cost."
                                                (if be (set-union bf after) bf)))
                             (costly (some (lambda (x) (costly-prefix-p x rules extent)) shared)))
                        (when (or conflict (and ae be))
-                         (emit (cond ((and ae be) :nullable-alternatives)
-                                     (costly :unbounded-shared-prefix)
-                                     (shared :shared-prefix) (t :first-overlap))
-                               (if costly :warning :info) expr path
-                               (cond ((and ae be) "Both alternatives can match empty input.")
-                                     (costly "Alternatives share a fragment that can repeat or recurse before diverging.")
-                                     (t "Ignoring predicates, alternative prediction sets overlap; one-token dispatch cannot distinguish them."))
-                               (list
-                                (cond ((and ae be) "Consolidate empty alternatives and inspect caller contexts before removing an empty path.")
-                                      (shared
-                                       (if antlr-p
-                                           "Consider factoring P X | P Y into P (X | Y); preserve labels, action timing, and precedence."
-                                           "Consider factoring (or (and P X) (and P Y)) into (and P (or X Y)); preserve labels, action timing, and precedence."))
-                                      (t "Consider giving alternatives distinct initial tokens or narrowing broad alternatives."))
-                                (if antlr-p
-                                    "If an existing semantic distinction separates alternatives, consider a pure, cheap {condition}? at the left edge; verify ANTLR predicate visibility and semantics."
-                                    "If an existing semantic distinction separates alternatives, consider a pure, cheap (cnvrs:predicate callback) at the left edge; preserve accepted input.")
-                                "Measure prediction costs on representative examples before changing the grammar.")
-                               :alternatives (list i j) :overlap conflict
-                               :shared-prefix (mapcar #'cnvrs::parser-expr-source shared)
-                               :predicate-present (or (has-type-p a 'cnvrs::parser-predicate-expr)
-                                                      (has-type-p b 'cnvrs::parser-predicate-expr)))
+                         (multiple-value-bind (covered limited) (coverage a b max-coverage-states)
+                           (when limited (incf coverage-limited) (setf complete nil))
+                           (let* ((lookahead (compare-prefixes (profile a) (profile b) lookahead-depth))
+                                  (semantic (or (sensitive a) (sensitive b)))
+                                  (code (cond ((and ae be) :nullable-alternatives)
+                                              (covered (if (eq (getf covered :kind) :full)
+                                                           :redundant-alternative :overlapping-coverage))
+                                              (costly :unbounded-shared-prefix)
+                                              (shared :shared-prefix) (t :first-overlap)))
+                                  (notes (list :alternatives (list i j) :overlap conflict
+                                               :shared-prefix (mapcar #'cnvrs::parser-expr-source shared)
+                                               :annotations (list (annotations a) (annotations b))
+                                               :original-alternatives (list (cnvrs::parser-expr-source a)
+                                                                            (cnvrs::parser-expr-source b))
+                                               :predicate-present (or (has-type-p a 'cnvrs::parser-predicate-expr)
+                                                                      (has-type-p b 'cnvrs::parser-predicate-expr))
+                                               :semantic-sensitive-p semantic
+                                               :lookahead lookahead :coverage covered
+                                               :coverage-complete-p (not limited))))
+                             (when covered
+                               (setf (getf covered :covered-alternative) (nth (getf covered :covered) (list i j))
+                                     (getf covered :covering-alternative) (nth (getf covered :covering) (list i j))
+                                     (getf notes :coverage) covered))
+                             (apply #'emit code (if (or covered costly) :warning :info) expr path
+                                    (cond ((and ae be) "Both alternatives can match empty input.")
+                                          (covered
+                                           (if (eq (getf covered :kind) :full)
+                                               "One alternative's recognition structure is covered by another alternative."
+                                               "A branch of a nested choice is already covered by another alternative, including optional suffix exits."))
+                                          (costly "Alternatives share a fragment that can repeat or recurse before diverging.")
+                                          ((eq (getf lookahead :status) :separated)
+                                           (format nil "Overlapping FIRST sets separate within ~D tokens of local lookahead."
+                                                   (getf lookahead :separating-depth)))
+                                          (t "Ignoring predicates, alternative prediction sets overlap; one-token dispatch cannot distinguish them."))
+                                    (append
+                                     (list
+                                      (cond (covered
+                                             (format nil "Consider removing the covered ~A from alternative ~D: ~A. Alternative ~D already accepts that fragment and its required suffixes."
+                                                     (if (eq (getf covered :kind) :full) "alternative" "nested branch")
+                                                     (getf covered :covered-alternative)
+                                                     (format-fragment (getf covered :fragment) source-grammar antlr-p)
+                                                     (getf covered :covering-alternative)))
+                                            (shared
+                                             (if antlr-p
+                                                 "Consider factoring P X | P Y into P (X | Y)."
+                                                 "Consider factoring (or (and P X) (and P Y)) into (and P (or X Y))."))
+                                            ((and ae be) "Consolidate empty alternatives and inspect caller contexts.")
+                                            (t "Consider giving alternatives distinct initial tokens or narrowing broad alternatives."))
+                                      "Preserve element/alternative labels, tree shape, action timing, predicate visibility, and precedence; recognition coverage alone does not establish a safe rewrite.")
+                                     (unless (eq (getf lookahead :status) :separated)
+                                       (list (if antlr-p
+                                                 "If an existing semantic distinction separates alternatives, consider a pure, cheap {condition}? at the left edge; verify ANTLR predicate visibility and semantics."
+                                                 "If an existing semantic distinction separates alternatives, consider a pure, cheap (cnvrs:predicate callback) at the left edge; preserve accepted input.")))
+                                     (list "Measure prediction costs on representative examples before changing the grammar."))
+                                    notes)))
                          (dolist (alt (list a b))
-                           (when (and (typep alt 'cnvrs::parser-sequence-expr)
-                                      (not (typep alt 'cnvrs::parser-choice-expr)))
-                             (let ((consumed nil))
-                               (dolist (part (children alt))
-                                 (when (and consumed (typep part 'cnvrs::parser-predicate-expr))
+                           (let ((consumed nil) (plain (unlabel alt)))
+                             (when (and (typep plain 'cnvrs::parser-sequence-expr)
+                                        (not (typep plain 'cnvrs::parser-choice-expr)))
+                               (dolist (part (children plain))
+                                 (when (and consumed (typep (unlabel part) 'cnvrs::parser-predicate-expr))
                                    (emit :late-predicate :info expr path
                                          "An overlapping alternative has a predicate after a consuming fragment."
                                          (list "Consider a left-edge guard only if it can be evaluated at entry with identical meaning; moving it may change semantics.")
-                                         :alternatives (list i j))
+                                         :alternatives (list i j) :semantic-sensitive-p t)
                                    (return))
                                  (unless (nth-value 1 (first-info part first nullable))
                                    (setf consumed t))))))))))))
@@ -266,22 +193,31 @@ Findings are conservative hypotheses, not proofs of ambiguity or runtime cost."
                                      "Consider an explicit separator or terminator, or narrow the body of cnvrs:? / * / +.")
                                  "Check caller contexts before changing greediness or moving the decision.")
                            :overlap conflict :continuation after)))))))))
-      (make-analysis-report :diagnostics (nreverse findings) :complete-p complete
-                            :statistics (list :rules (length ordered) :comparisons comparisons
-                                              :max-comparisons max-comparisons)))))
+      (when (plusp (prefix-budget-limited prefix-budget)) (setf complete nil))
+      (make-analysis-report
+       :diagnostics (stable-sort (nreverse findings) #'> :key #'diagnostic-priority) :complete-p complete
+       :statistics (list :rules (length ordered) :comparisons comparisons :max-comparisons max-comparisons
+                         :lookahead-depth lookahead-depth :prefix-states (prefix-budget-used prefix-budget)
+                         :prefix-limited (prefix-budget-limited prefix-budget) :coverage-limited coverage-limited
+                         :max-prefixes max-prefixes :max-prefix-states max-prefix-states
+                         :max-total-prefix-states max-total-prefix-states :max-coverage-states max-coverage-states)))))
 
 (defun write-report (report &optional (stream *standard-output*))
   "Write a human-readable report; return REPORT."
   (dolist (diagnostic (analysis-report-diagnostics report))
     (let ((source (diagnostic-source diagnostic)))
-      (format stream "~&~A ~A in ~A~@[ at line ~D~]: ~A~%"
+      (format stream "~&[~D/~A] ~A ~A in ~A~@[ at line ~D~]: ~A~%"
+              (diagnostic-priority diagnostic) (diagnostic-confidence diagnostic)
               (diagnostic-severity diagnostic) (diagnostic-code diagnostic)
               (or (getf source :name) (diagnostic-rule diagnostic))
               (getf source :line) (diagnostic-message diagnostic))
+      (let ((lookahead (getf (diagnostic-evidence diagnostic) :lookahead)))
+        (when lookahead (format stream "  Local lookahead: ~A~@[; separates at ~D tokens~].~%"
+                                (getf lookahead :status) (getf lookahead :separating-depth))))
       (when (getf source :text) (format stream "  ~A~%" (getf source :text)))
       (when (getf source :source-name) (format stream "  Source: ~A~%" (getf source :source-name)))
       (dolist (suggestion (diagnostic-suggestions diagnostic))
         (format stream "  ~A~%" suggestion))))
   (unless (analysis-report-complete-p report)
-    (format stream "~&Analysis incomplete: alternative comparison budget exhausted.~%"))
+    (format stream "~&Analysis incomplete: a comparison, coverage, or prefix exploration budget was exhausted.~%"))
   report)

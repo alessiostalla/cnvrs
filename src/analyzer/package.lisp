@@ -6,4 +6,5 @@
            #:diagnostic #:diagnostic-p #:diagnostic-code #:diagnostic-severity
            #:diagnostic-rule #:diagnostic-path #:diagnostic-source
            #:diagnostic-expression #:diagnostic-message #:diagnostic-suggestions
-           #:diagnostic-evidence #:rule-source #:write-report))
+           #:diagnostic-evidence #:diagnostic-priority #:diagnostic-confidence
+           #:rule-source #:write-report))

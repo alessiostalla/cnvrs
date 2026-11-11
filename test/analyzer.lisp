@@ -18,6 +18,118 @@
 (defun forbidden (input position)
   (declare (ignore input position)) (error "Static analysis invoked a callback"))
 
+(defun lookahead (d) (getf (diagnostic-evidence d) :lookahead))
+
+(defun run-pattern-tests ()
+  ;; Labels affect trees, but must not hide recognition prefixes.
+  (let* ((forms '((start (or (cnvrs:alt-label left (and (cnvrs:label x names) :a))
+                            (cnvrs:alt-label right (and (cnvrs:label y names) :b))))
+                 (names (+ :id))))
+         (d (code-p :unbounded-shared-prefix (findings forms))))
+    (check d "labels do not hide repeated shared calls")
+    (check (getf (diagnostic-evidence d) :annotations) "tree annotations retained")
+    (check (equal '(cnvrs:alt-label left (and (cnvrs:label x names) :a))
+                  (first (getf (diagnostic-evidence d) :original-alternatives)))
+           "original labeled alternative preserved")
+    (check (some (lambda (text) (search "tree shape" text)) (diagnostic-suggestions d))
+           "factoring warns about tree compatibility"))
+  (let* ((d (code-p :redundant-alternative
+                   (findings '((start (or (cnvrs:alt-label left :id)
+                                         (cnvrs:alt-label right :id))))))))
+    (check d "duplicate recognition across distinct alternative labels")
+    (check (eq :high (diagnostic-confidence d)) "structural duplicate has strong evidence")
+    (check (= 0 (getf (getf (diagnostic-evidence d) :coverage) :covered-alternative))
+           "coverage uses choice indexes"))
+  (check (code-p :redundant-alternative
+                 (findings '((start (or (and call over) (and call (cnvrs:? over))))
+                             (call (and :id :open :close)) (over :over))))
+         "required suffix is covered by optional suffix")
+  (check (code-p :redundant-alternative
+                 (findings '((start (or :a (or :a :b))))))
+         "nested choice covers a whole alternative")
+  (check (code-p :overlapping-coverage
+                 (findings '((start (or (and :p (or :a :b) :z)
+                                       (and :p :a (cnvrs:? :q) :z))))))
+         "nested sequence choice distribution with optional exit")
+  (let* ((before (import-grammar
+                 "parser grammar Window;
+                  expression : (function_call | function_name) over_clause #func
+                             | function_call (DOT expression)* within_group_clause? over_clause? #func;
+                  function_call : function_name LPAREN (expression (COMMA expression)*)? RPAREN;
+                  function_name : ID;
+                  over_clause : OVER LPAREN RPAREN;
+                  within_group_clause : WITHIN LPAREN expression RPAREN;"))
+         (after (import-grammar
+                 "parser grammar Window;
+                  expression : function_name over_clause #func
+                             | function_call (DOT expression)* within_group_clause? over_clause? #func;
+                  function_call : function_name LPAREN (expression (COMMA expression)*)? RPAREN;
+                  function_name : ID;
+                  over_clause : OVER LPAREN RPAREN;
+                  within_group_clause : WITHIN LPAREN expression RPAREN;"))
+         (old (analysis-report-diagnostics (analyze-grammar before)))
+         (new (analysis-report-diagnostics (analyze-grammar after)))
+         (d (code-p :overlapping-coverage old)))
+    (check d "SQL window-call duplicate branch identified")
+    (check (eq :partial (getf (getf (diagnostic-evidence d) :coverage) :kind))
+           "SQL diagnostic identifies partial coverage")
+    (check (some (lambda (text) (search "nested branch" text)) (diagnostic-suggestions d))
+           "SQL advice removes the nested branch")
+    (check (some (lambda (text) (search "function_call over_clause" text)) (diagnostic-suggestions d))
+           "SQL advice names the covered branch in original ANTLR syntax")
+    (check (not (code-p :overlapping-coverage new)) "SQL refactoring removes duplicate coverage")
+    (check (some (lambda (x) (eq :separated (getf (lookahead x) :status))) new)
+           "remaining SQL name-versus-call distinction separates with bounded lookahead")
+    (check (equal :antlr4 (getf (diagnostic-source d) :language)) "new diagnostic retains ANTLR source"))
+  (dolist (forms '(((start (or (and a :x) (and b :y))) (a :id) (b :id))
+                   ((start (or (and :id :x) (and :id :y))))))
+    (let* ((d (first (findings forms))) (e (lookahead d)))
+      (check (eq :separated (getf e :status)) "two-token discrimination across calls or literals")
+      (check (= 2 (getf e :separating-depth)) "exact local separating depth")
+      (check (= 10 (diagnostic-priority d)) "cheap overlap demoted")))
+  (let* ((d (first (findings '((start (or (and :a :b :x) (and :a :b :y))))))))
+    (check (= 3 (getf (lookahead d) :separating-depth)) "three-token discrimination"))
+  (let* ((d (first (analysis-report-diagnostics
+                    (analyze-grammar '((start (or (and :a :b :x) (and :a :b :y))))
+                                     :lookahead-depth 2)))))
+    (check (eq :overlap-through-bound (getf (lookahead d) :status)) "horizon does not imply ambiguity")
+    (check (> (diagnostic-priority d) 10) "unresolved depth ranks above bounded separation"))
+  (let* ((d (first (findings '((start (or :id (and :id :open :close))))))))
+    (check (eq :short-alternative (getf (lookahead d) :status)) "caller-dependent short alternative stays inconclusive"))
+  (let* ((ds (findings '((start (or (and (cnvrs:any) :x) (and (cnvrs:not-token (:a)) :y)))))))
+    (check (eq :separated (getf (lookahead (first ds)) :status)) "symbolic wildcard prefixes"))
+  (let* ((ds (findings '((start (or (and :id (cnvrs:predicate forbidden) :x)
+                                  (and :id (cnvrs:action forbidden) :y)))))))
+    (check (some (lambda (d) (eq :low (diagnostic-confidence d))) ds)
+           "callbacks lower confidence and are never executed"))
+  (check (not (code-p :redundant-alternative
+                     (findings '((start (or (and :id (cnvrs:action forbidden)) :id))))))
+         "callbacks are coverage barriers")
+  (check (not (code-p :redundant-alternative
+                     (findings '((start (or (and :id :x) (and :id :y)))))))
+         "matching bounded prefixes are not used to prove coverage")
+  (dolist (options '((:max-prefixes 1) (:max-prefix-states 1) (:max-total-prefix-states 0)))
+    (let* ((report (apply #'analyze-grammar '((start (or (and :id (or :x :z)) (and :id :y)))) options))
+           (d (first (analysis-report-diagnostics report))))
+      (check (not (analysis-report-complete-p report)) "prefix cap marks incomplete")
+      (check (eq :limited (getf (lookahead d) :status)) "limited profiles cannot prove separation")))
+  (let ((report (analyze-grammar '((start (or (and :a :x) (and :a :y)))) :max-coverage-states 1)))
+    (check (not (analysis-report-complete-p report)) "coverage cap marks incomplete")
+    (check (not (code-p :redundant-alternative (analysis-report-diagnostics report)))
+           "coverage exhaustion cannot prove coverage"))
+  (let ((report (analyze-grammar '((start (or loop :b)) (loop (and (cnvrs:? :b) loop :c)))
+                                 :max-prefix-states 30)))
+    (check (not (analysis-report-complete-p report)) "nullable recursion terminates under cap"))
+  (let* ((forms '((start (or (and :a :x) (and :a :y) (and :a :x)))))
+         (report (analyze-grammar forms))
+         (ds (analysis-report-diagnostics report)))
+    (check (eq :redundant-alternative (diagnostic-code (first ds))) "strong evidence sorted first")
+    (check (equal (mapcar #'diagnostic-evidence ds)
+                  (mapcar #'diagnostic-evidence (analysis-report-diagnostics (analyze-grammar forms))))
+           "ranking and evidence deterministic")
+    (check (search "separates at 2" (with-output-to-string (s) (write-report report s)))
+           "rendered report explains bounded separation")))
+
 (defun run-tests ()
   (setf *checks* 0)
   (check (null (findings '((start (or :a :b))))) "disjoint choices should be quiet")
@@ -54,7 +166,7 @@
   (let ((ds (findings '((start (or (and :a (cnvrs:predicate forbidden) :b)
                                   (and :a :c)))))))
     (check (code-p :late-predicate ds) "late predicate identified without executing it")
-    (check (getf (diagnostic-evidence (first ds)) :predicate-present) "opaque predicate recorded"))
+    (check (some (lambda (d) (getf (diagnostic-evidence d) :predicate-present)) ds) "opaque predicate recorded"))
   (let ((report (analyze-grammar '((start (or :a :a :a))) :max-comparisons 1)))
     (check (not (analysis-report-complete-p report)) "budget marked incomplete")
     (check (= 1 (getf (analysis-report-statistics report) :comparisons)) "budget enforced")
@@ -138,5 +250,6 @@
     (check (null (cnvrs::parser-definition-compiled definition)) "large grammar remains uncompiled")
     (check (every (lambda (d) (eq :antlr4 (getf (diagnostic-source d) :language)))
                   (analysis-report-diagnostics report)) "real grammar diagnostics retain source"))
+  (run-pattern-tests)
   (format t "~&~D analyzer checks passed.~%" *checks*)
   t)

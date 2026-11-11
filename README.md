@@ -363,10 +363,15 @@ compiled parsers for potential prediction costs:
  (cnvrs/analyzer:analyze-grammar *assignment*))
 ```
 
-The static pass flags overlapping alternatives, shared prefixes that repeat or
-recurse, optional/repetition continuation conflicts, and late predicates. It
-suggests factoring or guarded alternatives without running the parser or
-callbacks. Imported parser rules retain their original ANTLR text and locations
+The static pass flags overlapping alternatives, duplicate coverage across
+nested choices and optional suffixes, shared prefixes that repeat or recurse,
+optional/repetition continuation conflicts, and late predicates. Recognition
+comparison looks through labels while retaining them for tree compatibility
+review. Bounded multi-token lookahead lowers the priority of cheap overlaps;
+reports rank findings by evidence and expose confidence and resource limits.
+The analyzer suggests factoring, removing duplicate branches, or guarded
+alternatives without running the parser or callbacks. Imported parser rules
+retain their original ANTLR text and locations
 in `:rule-sources` metadata; pass `:source-name "Example.g4"` to the importer
 for a display label. Advice uses ANTLR syntax for imported rules.
 See [the analyzer API and algorithm notes](docs/analyzer.md) for diagnostics,

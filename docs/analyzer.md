@@ -43,6 +43,9 @@ The result is an `analysis-report` with `mode` (`:static`), `diagnostics`,
 `statistics`, and `complete-p`. Each diagnostic has:
 
 - `code`, `severity` (`:info` or `:warning`), and the exact Lisp `rule` symbol.
+- `priority`: a numeric review priority; larger values sort first. `confidence`
+  (`:high`, `:medium`, or `:low`) describes the strength of the static evidence,
+  independently of severity and without claiming a measured speedup.
 - `path`: zero-based child indexes within that rule's precedence-normalized
   expression. These are structural locations, not ANTLR alternative indexes.
 - `expression`: the CNVRS expression at that location.
@@ -51,7 +54,35 @@ The result is an `analysis-report` with `mode` (`:static`), `diagnostics`,
 
 Evidence for alternative conflicts includes zero-based `:alternatives` indexes
 in the normalized choice, `:overlap`, `:shared-prefix`, and
-`:predicate-present`. Token sets use `(:token value)`, `(:eof)`, `(:any)`, and
+`:predicate-present`. `:original-alternatives` preserves both annotated source
+forms. `:annotations` contains each alternative's element and alternative labels
+as `(:path ... :kind ... :name ...)` entries; paths here are relative to the
+original alternative. `:semantic-sensitive-p` follows rule calls to detect
+callbacks or precedence guards.
+
+`:coverage`, when present, records `:kind` (`:full` or `:partial`),
+`:covered-alternative` and `:covering-alternative` (choice indexes), and a
+`:fragment` witness. The witness uses structural keys such as `(:call rule
+precedence)`, `(:sequence ...)`, `(:choice ...)`, `(:optional ...)`, `(:star ...)`,
+`(:plus ...)`, and `(:expression source-form)`. Calls remain opaque in coverage
+proofs. `:covered` and `:covering` are indexes into the two compared alternatives,
+whereas `*-alternative` fields are indexes into the enclosing choice.
+`:coverage-complete-p` says whether that pair's coverage budget was sufficient.
+
+`:lookahead` records the token `:depth` and one of these `:status` values:
+
+- `:separated`, with the first `:separating-depth`: exhaustive local profiles
+  have no compatible prefix at that depth.
+- `:overlap-through-bound`: compatible prefixes remain at the horizon. This
+  does not establish ambiguity or unbounded lookahead.
+- `:short-alternative`: an alternative can finish before the horizon, leaving
+  the distinction dependent on its caller. No separation is claimed.
+- `:limited`: prefix exploration exhausted a resource budget. No separation
+  is claimed, even if the explored samples happen to be disjoint.
+
+An optional `:example` contains a symbolic prefix from the first alternative;
+like `:overlap`, it is not necessarily an exact intersection or an ambiguous
+complete input. Token sets use `(:token value)`, `(:eof)`, `(:any)`, and
 `(:except tokens)` descriptors; complements stay symbolic. The overlap evidence
 contains intersecting descriptors from the first set, rather than an enumerated
 intersection or a complete ambiguous input.
@@ -70,8 +101,10 @@ can be an entry point, so each FOLLOW set initially includes EOF.
 
 | Code | Detection | Suggested investigation |
 | --- | --- | --- |
+| `:redundant-alternative` | One alternative's recognition structure is contained in another, ignoring labels. | Remove the duplicate path after checking tree and semantic behavior. |
+| `:overlapping-coverage` | A branch inside a nested choice is contained in another alternative, including optional suffix exits. | Remove the covered nested branch, keeping its suffixes in the covering alternative. |
 | `:first-overlap` | Two alternative prediction sets intersect, including FOLLOW for nullable alternatives. | Distinct initial tokens, narrower alternatives, or an existing semantic distinction. |
-| `:shared-prefix` | Overlapping alternatives have structurally identical initial sequence elements. | Factor `P X \| P Y` into `P (X \| Y)`. |
+| `:shared-prefix` | Overlapping alternatives have structurally identical initial sequence elements after ignoring labels. | Factor `P X \| P Y` into `P (X \| Y)`. |
 | `:unbounded-shared-prefix` | A shared element contains repetition or reaches a recursive rule. | Move the decision after the common fragment; this can avoid scanning an arbitrarily long prefix for prediction. |
 | `:nullable-alternatives` | Both alternatives can match empty input. | Consolidate empty paths and inspect caller contexts. |
 | `:continuation-overlap` | An optional/repeated body's FIRST intersects the continuation. | Explicit separators/terminators or a narrower body. |
@@ -88,21 +121,79 @@ consumed input or intervening actions can change the language. The analyzer
 cannot synthesize or prove such predicates. It uses `(cnvrs:predicate callback)`
 in native advice and `{condition}?` in advice for imported rules.
 
-FIRST overlap alone does **not** prove ambiguity, long lookahead, full-context
-fallback, or poor performance. Even a repeated shared prefix can be cheap on a
-particular workload. Existing predicates may make alternatives disjoint. FOLLOW
-sets merge callers, so context-specific false positives are possible. Structural
-prefix comparison does not prove equivalence between differently written
-expressions; finite prefixes are reported without estimating a token depth.
-Indirect recursive nullable cycles are not a separate validation diagnostic.
-The analyzer complements the compiler's validation rather than replacing it.
+Recognition comparison strips element and alternative labels recursively. It
+retains callbacks and precedence operations as structural barriers and includes
+call precedence in reference identity. Coverage checks distribute nested
+choices under a work budget, match opaque rule calls, and follow optional or
+star exits symbolically. This recognizes, for example:
 
-Alternative comparisons are quadratic in choice width. `:max-comparisons`
-(default 10000) caps these comparisons across the grammar. If exhausted,
-`analysis-report-complete-p` is NIL, statistics record the used budget, and
-`write-report` says the analysis is incomplete. FIRST/FOLLOW and traversal still
-cover all rules; the budget is not a global time or memory limit. No token
-strings, recursive derivations, or parser runs are enumerated.
+```antlr
+expression : (function_call | function_name) over_clause #func
+           | function_call (DOT expression)* within_group_clause? over_clause? #func;
+```
+
+The first alternative's `function_call over_clause` branch is already accepted
+by the second alternative. `:overlapping-coverage` suggests removing that nested
+branch, leaving `function_name over_clause`. Its evidence retains the original
+labels. This is the pattern fixed by sql-parser commit `7bf8094`; it is covered
+by an offline regression test. Coverage is a conservative structural subset
+check, not a general grammar-language containment decision. It never uses
+bounded token samples to prove redundancy, and it does not expand references
+for coverage. Callback-bearing referenced rules lower confidence and require
+semantic review even when the structural match succeeds.
+
+The bounded lookahead pass expands references, sequences, nested alternatives,
+optionals and repetitions into symbolic token prefixes, stopping at a token
+horizon. It memoizes explored configurations and caches profiles per alternative.
+Predicates/actions are potentially successful epsilon edges and are never
+executed. Non-consuming recursion and branching are bounded by state and word
+limits. A completed short alternative remains caller-dependent: FOLLOW sets
+are not expanded into multi-token caller strings. For instance, `ID X | ID Y`
+separates at two tokens, whereas `ID | ID LPAREN ...` stays inconclusive.
+
+Reports are stably sorted by descending priority, preserving discovery order
+for ties. Base priorities are 100 for nullable repetitions, 95 for whole
+alternative coverage, 90 for partial coverage, 85 for unbounded shared fragments,
+75 for nullable alternatives, and 65 for late predicates. Remaining overlaps
+rank 60 if they persist through the horizon, 40 for structural shared prefixes
+with short alternatives, 30 for continuation conflicts, 25 for limited
+exploration, 20 for other caller-dependent overlaps, and 10 for bounded
+separation. Callback/precedence-sensitive alternative findings lose 15 points
+(with a floor of zero) and have low confidence. Structural coverage, unbounded
+shared fragments and nullable repetitions otherwise have high confidence;
+limited lookahead findings have low confidence; remaining findings have medium
+confidence. These scores prioritize review and do not estimate runtime cost.
+`write-report` prints priority, confidence, and local lookahead status.
+
+FIRST overlap alone does **not** prove ambiguity, long lookahead, full-context
+fallback, or poor performance. Existing predicates may make alternatives
+disjoint. FOLLOW sets merge callers, so context-specific false positives remain
+possible. Indirect recursive nullable cycles are not a separate validation
+diagnostic. The analyzer complements compiler validation rather than replacing it.
+
+### Resource limits
+
+All bounds are keyword arguments to `analyze-grammar`:
+
+| Option | Default | Scope |
+| --- | --- | --- |
+| `:max-comparisons` | 10000 | Alternative pairs across the grammar. |
+| `:lookahead-depth` | 3 | Local token horizon, from 1 through 16. Reaching this horizon is normal completion. |
+| `:max-prefixes` | 128 | Distinct symbolic prefix words per alternative. |
+| `:max-prefix-states` | 2000 | Explored configurations per alternative. |
+| `:max-total-prefix-states` | 250000 | Explored configurations across all cached alternative profiles. |
+| `:max-coverage-states` | 512 | Structural coverage work units per alternative pair. |
+
+Exhausting a resource budget marks `analysis-report-complete-p` NIL and
+`write-report` warns that analysis is incomplete. Statistics expose `:rules`,
+`:comparisons`, `:prefix-states`, `:prefix-limited` (number of capped profiles),
+`:coverage-limited` (number of capped pairs), the token horizon, and configured
+limits. A limited pass retains independently established structural findings.
+Increasing limits can improve coverage; it cannot establish general ambiguity
+or infer the semantics of a predicate. Pairwise choice checks remain quadratic
+in choice width. FIRST/FOLLOW computation and grammar traversal are outside
+these budgets; they are not global time or memory limits. No parser examples
+are run.
 
 ## ANTLR provenance
 
