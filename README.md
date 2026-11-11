@@ -352,6 +352,26 @@ Grammar prequels (`options`, `import`, `tokens`, `channels`, and `@` actions) ar
 
 The integration tests parse the upstream `ANTLRv4Lexer.g4` and `ANTLRv4Parser.g4` syntax trees offline. Those grammars use ANTLR features outside the current conversion subset.
 
+## Optional parser analyzer
+
+Load `cnvrs/analyzer` to inspect native grammar forms, parser definitions, or
+compiled parsers for potential prediction costs:
+
+```lisp
+(asdf:load-system :cnvrs/analyzer)
+(cnvrs/analyzer:write-report
+ (cnvrs/analyzer:analyze-grammar *assignment*))
+```
+
+The static pass flags overlapping alternatives, shared prefixes that repeat or
+recurse, optional/repetition continuation conflicts, and late predicates. It
+suggests factoring or guarded alternatives without running the parser or
+callbacks. Imported parser rules retain their original ANTLR text and locations
+in `:rule-sources` metadata; pass `:source-name "Example.g4"` to the importer
+for a display label. Advice uses ANTLR syntax for imported rules.
+See [the analyzer API and algorithm notes](docs/analyzer.md) for diagnostics,
+limitations, source references, and the optional test suite.
+
 ## Implementation
 
 Lisp grammar forms compile to a rule-call graph and independently compiled recognition and tree-building functions. The parser frontend lowers the graph and token kinds to the typed ATN and positive token types used by `cnvrs/runtime`, an internal package compiled as part of the main `cnvrs` system. Runtime compilation, `compile-file`/FASL loading, grammar composition, and optional `.g4` import all use this frontend.

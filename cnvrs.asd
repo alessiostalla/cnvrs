@@ -30,6 +30,21 @@
                (:file "src/antlr4")
                (:file "src/antlr4-convert")))
 
+(asdf:defsystem #:cnvrs/analyzer
+  :description "Optional static parser grammar performance diagnostics"
+  :depends-on (#:cnvrs)
+  :serial t
+  :in-order-to ((asdf:test-op (asdf:test-op "cnvrs/analyzer/tests")))
+  :components ((:file "src/analyzer/package")
+               (:file "src/analyzer/analyzer")))
+
+(asdf:defsystem #:cnvrs/analyzer/tests
+  :depends-on (#:cnvrs/analyzer)
+  :components ((:file "test/analyzer"))
+  :perform (asdf:test-op (operation system)
+             (declare (ignore operation system))
+             (funcall (find-symbol "RUN-TESTS" "CNVRS/ANALYZER/TESTS"))))
+
 (asdf:defsystem #:cnvrs/tests
   :depends-on (#:cnvrs)
   :serial t
