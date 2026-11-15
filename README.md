@@ -386,6 +386,87 @@ The ANTLR4 language grammar from [grammars-v4](https://github.com/antlr/grammars
 
 `cnvrs/antlr4:parse` requires distinct `:parser-package` and `:lexer-package` package designators. It interns parser rule names in the former and lexer rule names, token kinds, and lexer mode names in the latter. Imported symbols remain the user's package choice; it does not force token kinds into `KEYWORD`. If both packages make the same symbol available under a parser rule and token name, import signals a grammar error. The returned definition also works directly with `cnvrs:parse` and `cnvrs:lex`; compilation happens on first use. `cnvrs/antlr4:parse-tree` returns the ANTLR syntax tree and accepts `:rule` to select a grammar entry rule. `cnvrs/antlr4:*parser*` and `cnvrs/antlr4:*lexer*` are defined with complete `defparser` forms. The lexer adaptor handles action blocks, brackets, and context-dependent identifier token types.
 
+### Keeping the imported grammar as Lisp source
+
+Keep `.g4` as the source by calling `cnvrs/antlr4:parse` during your build or
+when loading your application. To migrate to Lisp, call `cnvrs:write-grammar`
+once, then maintain the generated file:
+
+```lisp
+(defpackage #:example/parser (:use #:cl))
+(defpackage #:example/lexer (:use #:cl))
+
+(let ((grammar (cnvrs/antlr4:parse
+                 (uiop:read-file-string #p"Example.g4")
+                 :parser-package :example/parser
+                 :lexer-package :example/lexer)))
+  (with-open-file (stream #p"example-grammar.lisp"
+                          :direction :output :if-exists :supersede
+                          :external-format :utf-8)
+    (cnvrs:write-grammar grammar stream :name 'example/parser::*grammar*)))
+
+;; In a later session, after loading CNVRS:
+(load #p"example-grammar.lisp" :external-format :utf-8)
+(cnvrs:parse example/parser::*grammar* "hello")
+```
+
+The output contains readable `cnvrs:defparser` and `cnvrs:defrule` forms and
+creates their packages when absent, including shadowed rule names and exported
+symbols. It can also be processed with `compile-file` and loaded as a FASL;
+the `.g4` file and ANTLR conversion are no longer needed. Existing packages are
+used as they stand. Any other packages supplying imported symbols or callbacks
+must already be available.
+
+`(cnvrs:write-grammar grammar stream &key name)` writes to an output stream and
+returns the grammar definition. The caller opens and closes the stream and
+chooses its encoding. Use `with-output-to-string` when you want text in memory.
+`:name` changes the generated definition's binding; by default it uses the
+imported grammar name. The original definition is not changed or compiled by
+exporting, and already compiled definitions can also be exported.
+
+`(cnvrs:grammar-source-forms grammar &key name)` returns the list of Lisp forms
+directly, including package declarations and any attached lexer definitions
+before the parser. You can inspect, edit, or evaluate these forms without
+printing and reading them. Returned conses are independent of the original
+grammar definition.
+
+```lisp
+(cnvrs:grammar-source-forms grammar :name 'example/parser::*grammar*)
+
+(with-output-to-string (stream)
+  (cnvrs:write-grammar grammar stream :name 'example/parser::*grammar*))
+```
+
+An attached lexer **definition**, including one resolved through `tokenVocab`,
+is emitted first under a binding named `<parser-binding>-LEXER`. Parser rule
+imports are flattened. Rule order, implicit literal tokens, labels, ANTLR
+precedence, fragments, lexer modes, channels, and ordered lexer commands are
+preserved. Original `.g4` comments, formatting, source metadata, and runtime
+caches are omitted.
+
+Supply action and predicate callbacks as function **names** when importing for
+export, and load those function definitions before loading or compiling the
+generated source. External lexer function names are also retained as references
+to functions supplied by your application. Function objects (including closures)
+and attached compiled lexers without their grammar definitions signal
+`cnvrs:grammar-error`. The
+exporter validates and renders the source before writing to its destination.
+
+Two public lexer expressions preserve imported constructs explicitly:
+
+- `(cnvrs:lexer-commands expression ((:more) (:push-mode mode)))` executes
+  commands in the listed order after a winning match. Supported commands are
+  `(:skip)`, `(:more)`, `(:pop-mode)`, `(:channel symbol)`, `(:type symbol)`,
+  `(:mode symbol)`, and `(:push-mode symbol)`. Ordinary rules can continue using
+  the corresponding rule options.
+- `(cnvrs:codepoint-set intervals &optional inverted scalar-intervals)` matches
+  inclusive integer intervals such as `((97 122))`, optionally inverted.
+  Bounds lie between `0` and `#x10ffff`. Scalar intervals are case-expanded
+  when `:case-insensitive t`; the first intervals remain unchanged when an
+  explicit scalar list is supplied. Omitting scalar intervals (or using `:all`)
+  case-expands the first intervals. This preserves ANTLR's distinction between
+  explicit characters/ranges and Unicode property sets.
+
 Conversion supports parser and lexer rules, alternatives, groups, `?`, `*`, `+`, nongreedy lexer suffixes `??`, `*?`, `+?`, literals, character ranges and sets, negated block sets (`~(A|B)` in parser rules and `~('a'|'b'..'d')` in lexer rules), fragments, lexer modes, `skip`, `channel(...)`, `pushMode(...)`, `popMode`, `mode(...)`, `more`, `type(...)`, Unicode properties, and grammar/rule `caseInsensitive` options. Parser element labels (`name=atom`, `names+=atom`, and labeled groups) become labeled element nodes; alternative labels (`#Name`) appear on the matching rule node. A parser grammar can use an external CNVRS lexer through `:lexer`, or parse a token sequence without one. A combined grammar creates lexer rules for string literals. `EOF` at the end of an alternative maps to CNVRS's whole-input check. Parser negated token sets compile to `(cnvrs:not-token (:a :b))` and consume one token whose kind is outside the set.
 
 For split ANTLR grammars, resolve `options { tokenVocab = Shared; }` with

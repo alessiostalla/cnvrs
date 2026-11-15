@@ -123,9 +123,9 @@ Redefinition replaces membership. Existing compiled parsers retain their snapsho
         (otherwise form))))
 
 (defun grammar-operator-p (symbol)
-  (member symbol '(and or * + seq ? *? +? ?? range unicode-property one-of not-one-of any
+  (member symbol '(and or * + seq ? *? +? ?? range unicode-property codepoint-set one-of not-one-of any
                    label alt-label token token-category not-token eof predicate action right
-                   source-order-precedence defparser defrule with-mode use)))
+                   source-order-precedence lexer-commands defparser defrule with-mode use)))
 
 (defun check-lexer-kind-overlap (rule-names lexer)
   (when (compiled-lexer-p lexer)

@@ -1,10 +1,10 @@
 (defpackage #:cnvrs
   (:use #:cl)
   (:shadow #:parse-error)
-  (:export #:seq #:? #:*? #:+? #:?? #:range #:unicode-property #:one-of #:not-one-of #:any #:eof
+  (:export #:seq #:? #:*? #:+? #:?? #:range #:unicode-property #:codepoint-set #:one-of #:not-one-of #:any #:eof
            #:label #:alt-label #:token #:token-category #:not-token #:predicate #:action #:right
            #:def-token-category #:token-category-members #:token-categories
-           #:source-order-precedence
+           #:source-order-precedence #:lexer-commands
            #:and #:or #:* #:+
            #:compile-grammar #:compile-lexer #:parse #:lex
            #:make-incremental-parser #:parse-incrementally
@@ -43,7 +43,7 @@
            #:compiled-lexer-set-modes
            #:lx-state-edges #:lx-state-accept
            #:lx-edge-kind #:lx-edge-target #:lx-edge-value
-           #:defparser #:use #:defrule #:with-mode
+           #:defparser #:use #:defrule #:with-mode #:write-grammar #:grammar-source-forms
            #:parser-definition-p #:lexer-matcher
            #:grammar-error #:parse-error
            #:lexical-error #:lexical-error-position #:lexical-error-character
