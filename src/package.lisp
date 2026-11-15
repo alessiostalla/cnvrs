@@ -1,11 +1,15 @@
 (defpackage #:cnvrs
   (:use #:cl)
   (:shadow #:parse-error)
-  (:export #:seq #:? #:*? #:+? #:?? #:range #:unicode-property #:one-of #:not-one-of #:any #:eof
-           #:label #:alt-label #:token #:not-token #:predicate #:action #:right
-           #:source-order-precedence
+  (:export #:seq #:? #:*? #:+? #:?? #:range #:unicode-property #:codepoint-set #:one-of #:not-one-of #:any #:eof
+           #:label #:alt-label #:token #:token-category #:not-token #:predicate #:action #:right
+           #:def-token-category #:token-category-members #:token-categories
+           #:source-order-precedence #:lexer-commands
            #:and #:or #:* #:+
            #:compile-grammar #:compile-lexer #:parse #:lex
+           #:make-incremental-parser #:parse-incrementally
+           #:incremental-parser-tree #:incremental-parser-restart-position
+           #:parser-checkpoint-rules
            #:make-lexer-state #:lexer-next-token #:*lexer-state*
            #:lexer-state-source #:lexer-state-start-line #:lexer-state-start-column
            #:lexer-simulator #:lexer-state-position #:lexer-state-line #:lexer-state-column #:lexer-state-start
@@ -39,7 +43,7 @@
            #:compiled-lexer-set-modes
            #:lx-state-edges #:lx-state-accept
            #:lx-edge-kind #:lx-edge-target #:lx-edge-value
-           #:defparser #:use #:defrule #:with-mode
+           #:defparser #:use #:defrule #:with-mode #:write-grammar #:grammar-source-forms
            #:parser-definition-p #:lexer-matcher
            #:grammar-error #:parse-error
            #:lexical-error #:lexical-error-position #:lexical-error-character

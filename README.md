@@ -1,6 +1,8 @@
 # CNVRS
 
-CNVRS compiles Common Lisp grammar forms into native parser functions and loadable FASLs. Its parser prediction runtime is a port of ANTLR Java 4.13.2. Lisp forms remain the primary grammar language; the optional `.g4` importer lowers ANTLR grammars into the same compiler.
+CNVRS, the **Contextual Nonterminal Variable-lookahead Recognition System**, is a Common Lisp implementation of adaptive LL(*) parsing, the algorithm described by Parr et al, and in particular as implemented in the ANTLR parser generator.
+
+CNVRS compiles Common Lisp grammar forms into native parser functions and loadable FASLs. An optional `.g4` importer lowers ANTLR grammars into the same compiler.
 
 See [CNVRS and ANTLR 4/Java: current differences](docs/runtime-comparison.md) for feature, algorithm, and benchmark comparisons.
 
@@ -30,9 +32,27 @@ See [CNVRS and ANTLR 4/Java: current differences](docs/runtime-comparison.md) fo
 | `(cnvrs:alt-label name a)` | Set `node-label` on the enclosing rule node when this alternative matches |
 | `rule-name` | Reference to the exact rule symbol |
 | `(cnvrs:token value)` | Match a token with `equal` |
+| `(cnvrs:token-category name)` | Match any token kind declared in the category |
 | Character, string, number, or symbol from a token package | Literal token |
 
 Grammar operators are recognized by symbol identity. Use the exported `cnvrs:` operators or import them into the grammar's package. `cnvrs:and`, `cnvrs:or`, `cnvrs:*`, and `cnvrs:+` are the corresponding symbols inherited from `COMMON-LISP`. A same-named symbol in another package is a different symbol: `cnvrs:predicate`, `my-parser:predicate`, and `my-lexer:predicate` can each have a separate role. A CNVRS operator symbol cannot name a parser rule or lexer token kind; for example, `CL:AND` is `CNVRS:AND` and is rejected as a rule name. Bare parser references use exact defined rule symbols; symbols from the packages containing parser rules that are not defined signal an undefined-rule error. Use `(cnvrs:token symbol)` to match a token symbol from one of those packages explicitly.
+
+## Token categories
+
+Declare a category's token symbols before compiling a parser that uses it:
+
+```lisp
+(cnvrs:def-token-category soft-keyword :yield :await)
+
+(cnvrs:defparser *identifier-parser*
+  (identifier (or :identifier (cnvrs:token-category soft-keyword))))
+```
+
+The lexer can still emit distinct `:yield` and `:await` tokens. The identifier rule accepts either, while other rules can match their exact identities. No attached lexer is needed: the category symbol records its members on its plist under `cnvrs:token-category-members`. Token symbols record their categories under `cnvrs:token-categories`. The functions `(cnvrs:token-category-members 'soft-keyword)` and `(cnvrs:token-categories :yield)` return copies of these lists; the former also returns a second value indicating whether the category is defined. Use the declaration helper to keep both directions consistent.
+
+`def-token-category` takes literal symbols, removes duplicate members, and replaces any previous membership for that category. A token may belong to multiple categories. At top level the declaration executes during compilation, loading, and evaluation, so a preceding declaration in the same file is available to `defparser`. Declarations in other files must be available in the compilation environment before the parser is compiled.
+
+Category references expand into ordinary literal token alternatives before parser analysis; they use the same token-set matching and lookahead as explicitly listing those alternatives, with no runtime plist checks or semantic predicates. Compiled parsers and their FASLs retain the resolved members even if declarations subsequently change. Recompiling a parser resolves the current declarations again. Referencing an undefined or empty category signals `cnvrs:grammar-error`. Category names and token kinds use exact symbol identity.
 
 ## Defining grammars with macros
 
@@ -159,6 +179,63 @@ An alternative may start with its own rule name. Recursive alternatives are list
 Here multiplication binds more tightly than addition, and exponentiation binds more tightly than both. The result contains nested `expr` nodes with the original rule name and token offsets. A recursive alternative can also be postfix, such as `(and expr :bang)`. A rule needs at least one non-left-recursive base alternative, and every recursive suffix must consume input. Indirect left recursion and cycles that consume no input remain invalid.
 
 `parse` accepts a sequence of tokens: a string is a sequence of characters, while a list or vector can contain arbitrary token values. It consumes the whole input and returns `node` structs. Each node has a rule name, ordered children, start/end token offsets, and an optional `node-label` (NIL when absent). Children are literal tokens or nodes for referenced rules. A labeled element produces a `:label` node containing its matched tokens or rule nodes; repetition produces one such node per match. An alternative label appears on the enclosing rule node. Invalid grammars signal `cnvrs:grammar-error`.
+
+### Incremental parsing
+
+Declare parser rules as checkpoint boundaries with `:checkpoint t`. An
+incremental session accepts successive complete input revisions, retains trees
+before a valid checkpoint, and reparses everything after it:
+
+```lisp
+(cnvrs:defparser *methods*
+  (document (* method))
+  (method (and #\[ (* (cnvrs:not-token (#\[ #\]))) #\]) :checkpoint t))
+
+(defparameter *session* (cnvrs:make-incremental-parser *methods*))
+(cnvrs:parse-incrementally *session* "[one][two]")
+(cnvrs:parse-incrementally *session* "[one][changed]")
+; => updated tree, 5 (restart offset in visible tokens)
+```
+
+`compile-grammar` accepts the same per-rule option, or a `:checkpoint-rules`
+list. `make-incremental-parser` also accepts `:checkpoint-rules`, overriding the
+declarations, plus `:rule` and `:channels`. This lets imported ANTLR grammars use
+checkpoints without changing their `.g4` source:
+
+```lisp
+(cnvrs:make-incremental-parser java-parser
+                              :checkpoint-rules (list 'java:methodDeclaration))
+```
+
+Use the actual rule symbols interned by the importer. Declarations survive
+grammar composition, cloning and FASL loading. Recompile existing grammar FASLs
+after updating CNVRS.
+
+A checkpoint records the caller continuation, precedence, and partial enclosing
+trees after a marked rule returns. Completed prefix nodes retain `eq` identity;
+enclosing nodes and the entire suffix are rebuilt. The session tracks prediction
+lookahead, including reads beyond the marked rule and EOF. If an edit invalidates
+those dependencies, it restarts earlier, potentially at the beginning. A
+declaration requests restart opportunities; unchanged rule text alone does not
+guarantee reuse. No-op revisions retain the root tree. The second return value
+and `incremental-parser-restart-position` report the restart offset;
+`incremental-parser-tree` returns the latest successful tree. A no-op reports
+the visible input length because parsing did not restart.
+
+The initial implementation requires the standard `:node` builder and rejects
+parser callbacks, custom lexer functions, and lexer callbacks with
+`grammar-error`. Built-in lexer commands and modes are supported. Every source
+revision is lexed in full, and tokens (including hidden channels, text and source
+locations) are compared to validate the saved prefix. Tokenization changes can
+therefore invalidate earlier checkpoints. Recovery is unsupported; failed
+revisions leave the previous session intact. Inputs, returned trees, and the
+grammar must remain unmodified while retained by a session. Sessions own mutable
+state and must not be used concurrently.
+
+Incremental execution currently uses the explicit-stack executor; ordinary
+`parse` retains its compiled rule functions and unobserved prediction loops.
+Full relexing and prefix comparison remain linear in input size. See
+[incremental benchmarks](bench/incremental.md) for measured costs and gains.
 
 Use `(cnvrs:eof)` for an explicit end-of-input assertion, including when `:require-eof nil` permits a prefix parse. `(cnvrs:any)` consumes any one token. Use `(cnvrs:not-token (:a :b))` in a parser rule to consume one token whose kind is neither `:a` nor `:b`. It never matches end of input. With `lexeme` input, the comparison uses `lexeme-kind`.
 
@@ -308,6 +385,87 @@ The ANTLR4 language grammar from [grammars-v4](https://github.com/antlr/grammars
 ```
 
 `cnvrs/antlr4:parse` requires distinct `:parser-package` and `:lexer-package` package designators. It interns parser rule names in the former and lexer rule names, token kinds, and lexer mode names in the latter. Imported symbols remain the user's package choice; it does not force token kinds into `KEYWORD`. If both packages make the same symbol available under a parser rule and token name, import signals a grammar error. The returned definition also works directly with `cnvrs:parse` and `cnvrs:lex`; compilation happens on first use. `cnvrs/antlr4:parse-tree` returns the ANTLR syntax tree and accepts `:rule` to select a grammar entry rule. `cnvrs/antlr4:*parser*` and `cnvrs/antlr4:*lexer*` are defined with complete `defparser` forms. The lexer adaptor handles action blocks, brackets, and context-dependent identifier token types.
+
+### Keeping the imported grammar as Lisp source
+
+Keep `.g4` as the source by calling `cnvrs/antlr4:parse` during your build or
+when loading your application. To migrate to Lisp, call `cnvrs:write-grammar`
+once, then maintain the generated file:
+
+```lisp
+(defpackage #:example/parser (:use #:cl))
+(defpackage #:example/lexer (:use #:cl))
+
+(let ((grammar (cnvrs/antlr4:parse
+                 (uiop:read-file-string #p"Example.g4")
+                 :parser-package :example/parser
+                 :lexer-package :example/lexer)))
+  (with-open-file (stream #p"example-grammar.lisp"
+                          :direction :output :if-exists :supersede
+                          :external-format :utf-8)
+    (cnvrs:write-grammar grammar stream :name 'example/parser::*grammar*)))
+
+;; In a later session, after loading CNVRS:
+(load #p"example-grammar.lisp" :external-format :utf-8)
+(cnvrs:parse example/parser::*grammar* "hello")
+```
+
+The output contains readable `cnvrs:defparser` and `cnvrs:defrule` forms and
+creates their packages when absent, including shadowed rule names and exported
+symbols. It can also be processed with `compile-file` and loaded as a FASL;
+the `.g4` file and ANTLR conversion are no longer needed. Existing packages are
+used as they stand. Any other packages supplying imported symbols or callbacks
+must already be available.
+
+`(cnvrs:write-grammar grammar stream &key name)` writes to an output stream and
+returns the grammar definition. The caller opens and closes the stream and
+chooses its encoding. Use `with-output-to-string` when you want text in memory.
+`:name` changes the generated definition's binding; by default it uses the
+imported grammar name. The original definition is not changed or compiled by
+exporting, and already compiled definitions can also be exported.
+
+`(cnvrs:grammar-source-forms grammar &key name)` returns the list of Lisp forms
+directly, including package declarations and any attached lexer definitions
+before the parser. You can inspect, edit, or evaluate these forms without
+printing and reading them. Returned conses are independent of the original
+grammar definition.
+
+```lisp
+(cnvrs:grammar-source-forms grammar :name 'example/parser::*grammar*)
+
+(with-output-to-string (stream)
+  (cnvrs:write-grammar grammar stream :name 'example/parser::*grammar*))
+```
+
+An attached lexer **definition**, including one resolved through `tokenVocab`,
+is emitted first under a binding named `<parser-binding>-LEXER`. Parser rule
+imports are flattened. Rule order, implicit literal tokens, labels, ANTLR
+precedence, fragments, lexer modes, channels, and ordered lexer commands are
+preserved. Original `.g4` comments, formatting, source metadata, and runtime
+caches are omitted.
+
+Supply action and predicate callbacks as function **names** when importing for
+export, and load those function definitions before loading or compiling the
+generated source. External lexer function names are also retained as references
+to functions supplied by your application. Function objects (including closures)
+and attached compiled lexers without their grammar definitions signal
+`cnvrs:grammar-error`. The
+exporter validates and renders the source before writing to its destination.
+
+Two public lexer expressions preserve imported constructs explicitly:
+
+- `(cnvrs:lexer-commands expression ((:more) (:push-mode mode)))` executes
+  commands in the listed order after a winning match. Supported commands are
+  `(:skip)`, `(:more)`, `(:pop-mode)`, `(:channel symbol)`, `(:type symbol)`,
+  `(:mode symbol)`, and `(:push-mode symbol)`. Ordinary rules can continue using
+  the corresponding rule options.
+- `(cnvrs:codepoint-set intervals &optional inverted scalar-intervals)` matches
+  inclusive integer intervals such as `((97 122))`, optionally inverted.
+  Bounds lie between `0` and `#x10ffff`. Scalar intervals are case-expanded
+  when `:case-insensitive t`; the first intervals remain unchanged when an
+  explicit scalar list is supplied. Omitting scalar intervals (or using `:all`)
+  case-expands the first intervals. This preserves ANTLR's distinction between
+  explicit characters/ranges and Unicode property sets.
 
 Conversion supports parser and lexer rules, alternatives, groups, `?`, `*`, `+`, nongreedy lexer suffixes `??`, `*?`, `+?`, literals, character ranges and sets, negated block sets (`~(A|B)` in parser rules and `~('a'|'b'..'d')` in lexer rules), fragments, lexer modes, `skip`, `channel(...)`, `pushMode(...)`, `popMode`, `mode(...)`, `more`, `type(...)`, Unicode properties, and grammar/rule `caseInsensitive` options. Parser element labels (`name=atom`, `names+=atom`, and labeled groups) become labeled element nodes; alternative labels (`#Name`) appear on the matching rule node. A parser grammar can use an external CNVRS lexer through `:lexer`, or parse a token sequence without one. A combined grammar creates lexer rules for string literals. `EOF` at the end of an alternative maps to CNVRS's whole-input check. Parser negated token sets compile to `(cnvrs:not-token (:a :b))` and consume one token whose kind is outside the set.
 
